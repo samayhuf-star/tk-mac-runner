@@ -1,0 +1,257 @@
+name: Time Kundli simulator proof and TestFlight (public runner, private source)
+
+# Free GitHub macOS runner. NO EAS cloud build. TestFlight only: this never submits for App Review.
+# The app source is private (samayhuf-star/Time-Kundli); it is checked out with a read-only deploy key
+# (secret TK_DEPLOY_KEY). Nothing from the app source is uploaded as an artifact. Logs and screenshots
+# here are PUBLIC, so the simulator flows use dummy client data only.
+# mode=sim        -> simulator proof only, no signing and no upload
+# mode=testflight -> the same simulator proof, then (only if every gating step passed) archive, export, upload
+# Secrets: TK_DEPLOY_KEY, and for mode=testflight: IOS_DIST_P12_B64, IOS_DIST_P12_PASS, IOS_PROFILE_APP_B64,
+#          IOS_PROFILE_NSE_B64, ASC_KEY_P8, ASC_KEY_ID, ASC_ISSUER_ID
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Time-Kundli branch or commit to build
+        required: true
+        default: testflight/build-24
+      mode:
+        description: sim (proof only) or testflight (proof, then upload)
+        required: true
+        default: sim
+        type: choice
+        options: [sim, testflight]
+
+concurrency:
+  group: time-kundli
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      TEAM_ID: PGLT2QZX88
+      APP_BUNDLE: com.samay.kundlimilan
+      NSE_BUNDLE: com.samay.kundlimilan.OneSignalNotificationServiceExtension
+      EXPO_NO_TELEMETRY: "1"
+      CI: "1"
+      OUT: ${{ github.workspace }}/sim-proof
+      UPLOAD: ${{ inputs.mode == 'testflight' }}
+    steps:
+      - name: Checkout Time-Kundli (private, read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: samayhuf-star/Time-Kundli
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.TK_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Select Xcode (Expo SDK 58 needs 26.4+)
+        run: |
+          for v in 26.6 26.5 26.4.1 26.4; do
+            if [ -d "/Applications/Xcode_$v.app" ]; then sudo xcode-select -s "/Applications/Xcode_$v.app"; break; fi
+          done
+          xcodebuild -version
+          xcrun simctl list devices available | grep -E "iPhone (SE|16e|16 Pro Max|17 Pro Max|Air|17)" || true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install JS dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Unit tests
+        run: npx jest 2>&1 | tail -n 15
+      - name: Load production env from eas.json
+        run: |
+          node -e '
+            const e = (require("./eas.json").build || {}).production || {};
+            for (const [k, v] of Object.entries(e.env || {})) if (v !== "") console.log(`${k}=${v}`);
+          ' >> "$GITHUB_ENV"
+      - name: Show version and build number
+        run: grep -n '"version"\|buildNumber' app.json
+      - name: Expo prebuild (iOS)
+        run: npx expo prebuild --platform ios --clean --no-install
+      - name: Pod install
+        run: cd ios && pod install --repo-update
+      - name: Workspace and scheme
+        run: |
+          WS=$(ls -d ios/*.xcworkspace | head -1); NAME=$(basename "$WS" .xcworkspace)
+          echo "WORKSPACE=$WS" >> "$GITHUB_ENV"; echo "SCHEME=$NAME" >> "$GITHUB_ENV"
+
+      # ---------- simulator proof (same source and production env as the archive) ----------
+      - name: Build simulator app
+        run: |
+          set -o pipefail
+          mkdir -p "$OUT"; LOGS="$RUNNER_TEMP/logs"; mkdir -p "$LOGS"
+          xcodebuild build -workspace "$WORKSPACE" -scheme "$SCHEME" -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/dd-sim" \
+            CODE_SIGNING_ALLOWED=NO > "$LOGS/xcodebuild-sim.log" 2>&1 || { grep -E "error:" "$LOGS/xcodebuild-sim.log" | sort -u | head -n 40; exit 1; }
+          tail -n 5 "$LOGS/xcodebuild-sim.log"
+          APP=$(find "$RUNNER_TEMP/dd-sim/Build/Products" -maxdepth 3 -path '*iphonesimulator/*.app' ! -name '*Tests*' | head -1)
+          echo "APP=$APP" >> "$GITHUB_ENV"; echo "$APP"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" | tee "$OUT/sim-version.txt"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist" | tee -a "$OUT/sim-version.txt"
+      - name: Pick simulators (small and large)
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json, subprocess, sys
+          d = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))["devices"]
+          devs = []
+          for rt, v in d.items():
+              if "iOS" not in rt: continue
+              ver = tuple(int(x) for x in rt.split("iOS-")[-1].split("-") if x.isdigit())
+              for x in v:
+                  if x["name"].startswith("iPhone"): devs.append((ver, x["name"], x["udid"]))
+          def pick(names):
+              for n in names:
+                  c = sorted([x for x in devs if x[1] == n], reverse=True)
+                  if c: return c[0]
+              return None
+          small = pick(["iPhone SE (3rd generation)", "iPhone 16e", "iPhone 17e"])
+          large = pick(["iPhone 16 Pro Max", "iPhone 17 Pro Max", "iPhone 15 Pro Max", "iPhone 16 Plus"])
+          if not small or not large:
+              sys.stderr.write("no suitable simulators: %s\n" % sorted({x[1] for x in devs})); sys.exit(1)
+          sys.stderr.write("small=%s large=%s\n" % (small[1], large[1]))
+          print("SMALL_UDID=%s\nLARGE_UDID=%s\nSMALL_NAME=%s\nLARGE_NAME=%s" % (small[2], large[2], small[1].replace(" ", "_"), large[1].replace(" ", "_")))
+          PY
+      - name: Install Maestro
+        run: |
+          curl -Ls "https://get.maestro.mobile.dev" | bash
+          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
+      - name: Simulator flows (gating)
+        id: sim
+        run: |
+          set -o pipefail
+          echo "BUNDLE_ID=$APP_BUNDLE" >> "$GITHUB_ENV"; export BUNDLE_ID="$APP_BUNDLE"
+          echo "small: $SMALL_NAME  large: $LARGE_NAME" | tee "$OUT/devices.txt"
+          bash qa/sim/flow.sh
+      - name: Upload simulator proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: time-kundli-sim-proof
+          if-no-files-found: warn
+          path: sim-proof
+
+      # ---------- TestFlight (only on ci/tk-testflight-** and only after the simulator gate passed) ----------
+      - name: Import signing assets
+        if: env.UPLOAD == 'true'
+        env:
+          P12_B64: ${{ secrets.IOS_DIST_P12_B64 }}
+          P12_PASS: ${{ secrets.IOS_DIST_P12_PASS }}
+          PROF_APP_B64: ${{ secrets.IOS_PROFILE_APP_B64 }}
+          PROF_NSE_B64: ${{ secrets.IOS_PROFILE_NSE_B64 }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          set -e
+          KC="$RUNNER_TEMP/build.keychain-db"; KCPASS="$(uuidgen)"
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          echo "$P12_B64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security import "$RUNNER_TEMP/dist.p12" -k "$KC" -P "$P12_PASS" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KC"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          for pair in "APP:$PROF_APP_B64" "NSE:$PROF_NSE_B64"; do
+            tag="${pair%%:*}"; b64="${pair#*:}"
+            echo "$b64" | base64 --decode > "$RUNNER_TEMP/$tag.mobileprovision"
+            security cms -D -i "$RUNNER_TEMP/$tag.mobileprovision" > "$RUNNER_TEMP/$tag.plist"
+            uuid=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/$tag.plist")
+            name=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/$tag.plist")
+            cp "$RUNNER_TEMP/$tag.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$uuid.mobileprovision"
+            echo "${tag}_PROFILE_NAME=$name" >> "$GITHUB_ENV"
+            echo "$tag profile: $name ($uuid)"
+          done
+          echo "KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf '%s\n' "$ASC_KEY_P8" > "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+      - name: Configure manual signing per target
+        if: env.UPLOAD == 'true'
+        run: |
+          ruby -e '
+            require "xcodeproj"
+            proj = Dir["ios/*.xcodeproj"].first
+            p = Xcodeproj::Project.open(proj)
+            map = { ENV["APP_BUNDLE"] => ENV["APP_PROFILE_NAME"], ENV["NSE_BUNDLE"] => ENV["NSE_PROFILE_NAME"] }
+            seen = []
+            p.targets.each do |t|
+              t.build_configurations.each do |c|
+                b = c.build_settings["PRODUCT_BUNDLE_IDENTIFIER"].to_s
+                next unless map.key?(b)
+                seen << b
+                c.build_settings["CODE_SIGN_STYLE"] = "Manual"
+                c.build_settings["DEVELOPMENT_TEAM"] = ENV["TEAM_ID"]
+                c.build_settings["PROVISIONING_PROFILE_SPECIFIER"] = map[b]
+                c.build_settings["CODE_SIGN_IDENTITY"] = "Apple Distribution"
+                c.build_settings["CODE_SIGN_IDENTITY[sdk=iphoneos*]"] = "Apple Distribution"
+              end
+            end
+            p.save
+            missing = map.keys - seen.uniq
+            abort("targets not found for: #{missing.join(",")}") unless missing.empty?
+            puts "signing configured for: #{seen.uniq.join(", ")}"
+          '
+      - name: Archive
+        if: env.UPLOAD == 'true'
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -workspace "$WORKSPACE" -scheme "$SCHEME" -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/app.xcarchive" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" > "$RUNNER_TEMP/archive.log" 2>&1 || {
+              grep -E "error:" "$RUNNER_TEMP/archive.log" | sort -u | head -n 60; exit 1; }
+          tail -n 8 "$RUNNER_TEMP/archive.log"
+      - name: Export IPA
+        if: env.UPLOAD == 'true'
+        run: |
+          set -o pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>export</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${APP_BUNDLE}</key><string>${APP_PROFILE_NAME}</string>
+              <key>${NSE_BUNDLE}</key><string>${NSE_PROFILE_NAME}</string>
+            </dict>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/app.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" 2>&1 | tail -n 40
+          IPA=$(ls "$RUNNER_TEMP"/export/*.ipa | head -1)
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          unzip -p "$IPA" 'Payload/*.app/Info.plist' > "$RUNNER_TEMP/ipa-info.plist" || true
+          plutil -p "$RUNNER_TEMP/ipa-info.plist" | grep -E "CFBundleShortVersionString|CFBundleVersion|CFBundleIdentifier"
+      - name: Upload to TestFlight (altool, ASC API key)
+        if: env.UPLOAD == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          xcrun altool --upload-app --type ios --file "$IPA" \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" 2>&1 | tee "$RUNNER_TEMP/altool.log"
+          grep -i "delivery uuid" "$RUNNER_TEMP/altool.log" || true
+      - name: Cleanup
+        if: always() && env.UPLOAD == 'true'
+        run: |
+          rm -rf "$HOME/.appstoreconnect" "$RUNNER_TEMP/dist.p12" "$HOME/Library/MobileDevice/Provisioning Profiles"
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
